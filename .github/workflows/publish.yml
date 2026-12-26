@@ -16,47 +16,74 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      changed: ${{ steps.release.outputs.changed }}
+      changed: ${{ steps.build.outputs.changed }}
     steps:
-      - id: release
-        name: Compare the published KUI main release with the organization site
+      - name: Check out Kense website sources (KUI)
+        uses: actions/checkout@v4
+        with:
+          repository: kense-labs/KUI
+          ref: main
+          path: KUI
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out KStore catalog (optional live sync)
+        uses: actions/checkout@v4
+        with:
+          repository: kense-labs/kstore
+          ref: main
+          path: kstore
+          fetch-depth: 1
+          persist-credentials: false
+        continue-on-error: true
+
+      - id: build
+        name: Build Kense main site (--kense-only, zero 396-component WASM)
         env:
-          CHANNEL: https://kense-labs.github.io/KUI
           SITE: https://kense-labs.github.io
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          status=$(curl -sSL --retry 3 -w '%{http_code}' "$CHANNEL/release.json" -o release.json)
-          if [ "$status" = 404 ]; then
-            echo 'No organization release is available yet.'
-            echo 'changed=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          test "$status" = 200
-          sha=$(jq -er '.revision | select(test("^[0-9a-f]{40}$"))' release.json)
-          digest=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' release.json)
+          kui_sha=$(git -C KUI rev-parse HEAD)
+          kstore_sha=$(git -C kstore rev-parse HEAD 2>/dev/null || echo "snapshot")
+          release_id="${kui_sha}:${kstore_sha}"
           current=$(curl -fsSL "$SITE/site-release.txt" || true)
-          if [ "$sha" = "$current" ]; then
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$release_id" = "$current" ]; then
+            echo "Kense site already up to date ($release_id)."
             echo 'changed=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          curl -fsSL --retry 3 "$CHANNEL/releases/$sha/site.tar.gz" -o site.tar.gz
-          echo "$digest  site.tar.gz" | sha256sum --check
-          mkdir site
-          python3 - <<'PY'
-          import tarfile
-          with tarfile.open("site.tar.gz") as archive:
-              if any(not (f.isfile() or f.isdir()) for f in archive):
-                  raise ValueError("unexpected member in site release")
-              archive.extractall("site", filter="data")
-          PY
-          test "$(cat site/site-release.txt)" = "$sha"
-          test -f site/kui/index.html
+
+          # Install prebuilt klang v0.9.3 (Linux x64) with pinned SHA-256 verification
+          curl -fsSL --retry 3 \
+            https://github.com/kense-labs/klang/releases/download/v0.9.3/klang-v0.9.3-linux-x64.tar.gz \
+            -o "$RUNNER_TEMP/klang.tar.gz"
+          echo "24896a7236b79b36f4057c403b727989a39152d675a0a26289f5a1866cb8e264  $RUNNER_TEMP/klang.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/klang.tar.gz" -C "$RUNNER_TEMP"
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$RUNNER_TEMP/klang-v0.9.3-linux-x64/k" "$HOME/.local/bin/k"
+          export PATH="$HOME/.local/bin:$PATH"
+          k --version
+
+          # Build ONLY Kense main site (homepage + KStore + KGame, zero KUI 396 WASM components)
+          cd KUI
+          k install --locked
+          k build --locked website/site/main.k -o "$RUNNER_TEMP/kui-site-bin"
+          "$RUNNER_TEMP/kui-site-bin" --root "$PWD" --kense-only
+          k build --locked tools/site-check/main.k -o "$RUNNER_TEMP/kui-site-check"
+          "$RUNNER_TEMP/kui-site-check" --kense-only "$PWD/website/dist"
+          printf '%s\n' "$release_id" > "$PWD/website/dist/site-release.txt"
+          cd ..
+          mv KUI/website/dist site
           test -f site/index.html
+          test -f site/store/index.html
+          test -f site/kui/index.html
           echo 'changed=true' >> "$GITHUB_OUTPUT"
 
       # Static /krun docs (not KUI router). Sourced from branch krun-docs on this repo.
-      - if: steps.release.outputs.changed == 'true'
+      - if: steps.build.outputs.changed == 'true'
         uses: actions/checkout@v4
         with:
           ref: krun-docs
@@ -64,22 +91,21 @@ jobs:
           fetch-depth: 1
         continue-on-error: true
 
-      - if: steps.release.outputs.changed == 'true'
+      - if: steps.build.outputs.changed == 'true'
         name: Overlay /krun
         run: |
           set -euo pipefail
           if [ -f krun-docs/index.html ] || [ -d krun-docs/runtime ]; then
             rm -rf site/krun
             mkdir -p site/krun
-            # branch tip is the docs root (no nested .git)
             tar -C krun-docs -cf - --exclude .git . | tar -C site/krun -xf -
             test -f site/krun/index.html
             echo 'Overlayed site/krun from krun-docs branch'
           else
-            echo 'No krun-docs branch content yet; publishing KUI site without /krun'
+            echo 'No krun-docs branch content yet; publishing Kense site without /krun'
           fi
 
-      - if: steps.release.outputs.changed == 'true'
+      - if: steps.build.outputs.changed == 'true'
         uses: actions/upload-pages-artifact@v4
         with:
           path: site
