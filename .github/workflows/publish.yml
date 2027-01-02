@@ -29,16 +29,6 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Check out KStore catalog (optional live sync)
-        uses: actions/checkout@v4
-        with:
-          repository: kense-labs/kstore
-          ref: main
-          path: kstore
-          fetch-depth: 1
-          persist-credentials: false
-        continue-on-error: true
-
       - id: build
         name: Build Kense main site (--kense-only, zero 396-component WASM)
         env:
@@ -47,8 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           kui_sha=$(git -C KUI rev-parse HEAD)
-          kstore_sha=$(git -C kstore rev-parse HEAD 2>/dev/null || echo "snapshot")
-          release_id="${kui_sha}:${kstore_sha}"
+          release_id="${kui_sha}"
           current=$(curl -fsSL "$SITE/site-release.txt" || true)
           if [ "$EVENT_NAME" = "schedule" ] && [ "$release_id" = "$current" ]; then
             echo "Kense site already up to date ($release_id)."
@@ -67,7 +56,7 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           k --version
 
-          # Build ONLY Kense main site (homepage + KStore + KGame, zero KUI 396 WASM components)
+          # Build ONLY Kense main site (homepage + KGame, zero KUI 396 WASM components)
           cd KUI
           k install --locked
           k build --locked website/site/main.k -o "$RUNNER_TEMP/kui-site-bin"
@@ -78,7 +67,8 @@ jobs:
           cd ..
           mv KUI/website/dist site
           test -f site/index.html
-          test -f site/store/index.html
+          test ! -e site/store/index.html
+          test ! -e site/en/store/index.html
           test -f site/kui/index.html
           echo 'changed=true' >> "$GITHUB_OUTPUT"
 
